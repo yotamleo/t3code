@@ -151,6 +151,171 @@ it.effect("list includes delegated threads across pages and still leaves out sub
   ),
 );
 
+const listRow = (id: string, fields: Readonly<Record<string, unknown>> = {}) => ({
+  threadId: id,
+  projectId: "project-1",
+  title: id,
+  createdBy: "user",
+  creationSource: "web",
+  status: "idle",
+  latestRunId: null,
+  providerInstanceId: "codex",
+  model: "test",
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  linkedPullRequest: null,
+  settled: false,
+  settledAt: null,
+  snoozed: false,
+  snoozedUntil: null,
+  parentThreadId: null,
+  relationshipToParent: null,
+  itemCount: 0,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  ...fields,
+});
+
+/** A server holding a root, its subagent and a settled thread. `broken` fails every read. */
+const censusServer = (baseDir: string): McpBridge.McpToolSession["call"] => {
+  const child = listRow("child", { parentThreadId: "root", relationshipToParent: "subagent" });
+  const root = listRow("root", {
+    pendingBackgroundTasks: [{ taskId: "task-1", kind: "subagent", childThreadId: "child" }],
+  });
+  const done = listRow("done", { settled: true, settledAt: "2026-01-02T00:00:00.000Z" });
+  const failed = (code: string) =>
+    Effect.succeed({
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ _tag: "OrchestratorMcpFailure", code, message: code }),
+        },
+      ],
+    });
+  return (tool, args) => {
+    if (tool === "t3_project_list")
+      return Effect.succeed({
+        structuredContent: {
+          projects: [{ id: "project-1", title: "Project", workspaceRoot: baseDir }],
+          nextCursor: null,
+        },
+      });
+    if (tool === "t3_thread_list") {
+      const threads = [root, child, done].filter(
+        (row) => args.settled === undefined || row.settled === args.settled,
+      );
+      return Effect.succeed({
+        structuredContent: {
+          projectId: "project-1",
+          currentThreadId: null,
+          threads,
+          nextCursor: null,
+          total: threads.length,
+        },
+      });
+    }
+    if (tool === "t3_thread_read") {
+      if (args.threadId === "broken") return failed("orchestration_error");
+      if (args.threadId !== "done") return failed("thread_not_found");
+      return Effect.succeed({
+        structuredContent: {
+          thread: {
+            ...done,
+            activeRunId: null,
+            titleRegeneration: null,
+            branch: null,
+            worktreePath: "/wt/done",
+            runCount: 1,
+            pendingRequestCount: 0,
+            archived: false,
+          },
+          recentRuns: [],
+          items: [],
+          nextPosition: null,
+          hasMore: false,
+        },
+      });
+    }
+    return Effect.die(`unexpected ${tool} call`);
+  };
+};
+
+const listJson = (...flags: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-list-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    using _session = vi
+      .spyOn(McpBridge, "mcpToolSession")
+      .mockReturnValue(Effect.succeed({ call: censusServer(baseDir) }));
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "list",
+      "--project",
+      "project-1",
+      "--json",
+      "--base-dir",
+      baseDir,
+      ...flags,
+    ]);
+    return JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<
+      Record<string, unknown>
+    >;
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  );
+
+const ids = (rows: ReadonlyArray<Record<string, unknown>>) => rows.map((row) => row.threadId);
+
+it.effect("list --unsettled leaves out settled threads", () =>
+  Effect.gen(function* () {
+    assert.deepStrictEqual(ids(yield* listJson("--unsettled")), ["root"]);
+  }),
+);
+
+it.effect("list --include-subagents keeps the parent and child links", () =>
+  Effect.gen(function* () {
+    const [root, child] = yield* listJson("--unsettled", "--include-subagents");
+    assert.strictEqual(child?.relationshipToParent, "subagent");
+    assert.strictEqual(child?.parentThreadId, "root");
+    assert.deepStrictEqual(root?.pendingBackgroundTasks, [
+      { taskId: "task-1", kind: "subagent", childThreadId: "child" },
+    ]);
+  }),
+);
+
+it.effect("list --also adds a settled thread and leaves out an unknown id", () =>
+  Effect.gen(function* () {
+    const rows = yield* listJson("--unsettled", "--also", "done,gone,root,done");
+    assert.deepStrictEqual(ids(rows), ["root", "done"]);
+    assert.strictEqual(rows[1]?.settled, true);
+    assert.deepStrictEqual(rows[1]?.pendingBackgroundTasks, []);
+    assert.isFalse("worktreePath" in (rows[1] ?? {}));
+  }),
+);
+
+it.effect("list --also fails when a named thread cannot be read", () =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(listJson("--unsettled", "--also", "broken"));
+    assert.strictEqual(error.message, "orchestration_error");
+  }),
+);
+
 it.effect("list shows that a thread is waiting for an answer, not only that it is running", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

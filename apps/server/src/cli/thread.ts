@@ -82,7 +82,11 @@ export class ThreadServerUnreachableError extends Schema.TaggedError<ThreadServe
 
 export class ThreadToolFailedError extends Schema.TaggedError<ThreadToolFailedError>()(
   "ThreadToolFailedError",
-  { tool: Schema.String, detail: Schema.String },
+  {
+    tool: Schema.String,
+    detail: Schema.String,
+    code: Schema.optional(OrchestratorMcpFailure.fields.code),
+  },
 ) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
@@ -195,11 +199,11 @@ const ThreadLaunchResult = Schema.Struct({
   runId: Schema.NullOr(RunId),
 });
 
-const toolFailureDetail = (result: typeof ToolResult.Type) => {
+const toolFailure = (result: typeof ToolResult.Type) => {
   const text = result.content?.find((part) => part.text !== undefined)?.text ?? "";
   return Option.match(decodeFailureText(text), {
-    onNone: () => text || "The tool call failed.",
-    onSome: (failure) => failure.message,
+    onNone: () => ({ detail: text || "The tool call failed." }),
+    onSome: (failure) => ({ detail: failure.message, code: failure.code }),
   });
 };
 
@@ -240,7 +244,7 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
       );
       const result = yield* decodeToolResult(raw).pipe(Effect.mapError(() => unexpected(tool)));
       if (result.isError === true) {
-        return yield* new ThreadToolFailedError({ tool, detail: toolFailureDetail(result) });
+        return yield* new ThreadToolFailedError({ tool, ...toolFailure(result) });
       }
       return yield* Schema.decodeUnknownEffect(schema)(result.structuredContent).pipe(
         Effect.mapError(() => unexpected(tool)),
@@ -979,11 +983,62 @@ const decodeThreadId = (value: string) =>
     ),
   );
 
+/**
+ * The named thread as a list row, or none when the server has no such thread.
+ * Any other failure fails the command, so it cannot pass for a missing thread.
+ */
+const readListItem = (tools: ThreadTools, threadId: ThreadId) =>
+  tools
+    .call("t3_thread_read", { threadId, limit: 1, runLimit: 1 }, OrchestratorMcpThreadReadResult)
+    .pipe(
+      Effect.map(({ thread }) => {
+        const {
+          activeRunId: _activeRunId,
+          titleRegeneration: _titleRegeneration,
+          lastTitleRegeneration: _lastTitleRegeneration,
+          branch: _branch,
+          worktreePath: _worktreePath,
+          runCount: _runCount,
+          pendingQuestionRequestIds: _pendingQuestionRequestIds,
+          archived: _archived,
+          pendingRequestCount,
+          ...shared
+        } = thread;
+        // A read leaves these out when empty; a list row always carries them.
+        return Option.some<OrchestratorMcpThreadListItem>({
+          ...shared,
+          pullRequestCount: shared.pullRequestCount ?? 0,
+          openPullRequestCount: shared.openPullRequestCount ?? 0,
+          blockedOnThreadWait: shared.blockedOnThreadWait ?? false,
+          pendingBackgroundTasks: shared.pendingBackgroundTasks ?? [],
+          waitingForInput: pendingRequestCount > 0,
+        });
+      }),
+      Effect.catchTags({
+        ThreadToolFailedError: (error) =>
+          error.code === "thread_not_found" ? Effect.succeedNone : Effect.fail(error),
+      }),
+    );
+
 const threadListCommand = Command.make("list", {
   ...projectLocationFlags,
   project: Flag.String("project").pipe(
     Flag.withDescription("Project id or a path inside the project. Defaults to this directory."),
     Flag.withDefault("."),
+  ),
+  unsettled: Flag.Boolean("unsettled").pipe(
+    Flag.withDescription("Leave out settled threads."),
+    Flag.withDefault(false),
+  ),
+  includeSubagents: Flag.Boolean("include-subagents").pipe(
+    Flag.withDescription("Also list subagent threads."),
+    Flag.withDefault(false),
+  ),
+  also: Flag.String("also").pipe(
+    Flag.withDescription(
+      "Comma-separated thread ids to add to the list, whatever their project or state. Ids with no thread are left out.",
+    ),
+    Flag.optional,
   ),
   json: jsonFlag,
 }).pipe(
@@ -998,13 +1053,37 @@ const threadListCommand = Command.make("list", {
         while (cursor !== null) {
           const page: OrchestratorMcpThreadListResult = yield* tools.call(
             "t3_thread_list",
-            { projectId: project.id, includeSubagents: true, limit: 100, cursor },
+            {
+              projectId: project.id,
+              includeSubagents: true,
+              limit: 100,
+              cursor,
+              ...(flags.unsettled ? { settled: false } : {}),
+            },
             OrchestratorMcpThreadListResult,
           );
           threads.push(
-            ...page.threads.filter((thread) => thread.relationshipToParent !== "subagent"),
+            ...page.threads.filter(
+              (thread) => flags.includeSubagents || thread.relationshipToParent !== "subagent",
+            ),
           );
           cursor = page.nextCursor;
+        }
+        const listed = new Set<string>(threads.map((thread) => thread.threadId));
+        const named = Option.getOrElse(flags.also, () => "")
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id !== "" && !listed.has(id));
+        const added = yield* Effect.forEach(
+          new Set(named),
+          (id) => Effect.flatMap(decodeThreadId(id), (threadId) => readListItem(tools, threadId)),
+          { concurrency: 8 },
+        );
+        for (const thread of added.flatMap(Option.toArray)) {
+          // The server may resolve an id to a thread the list already holds.
+          if (listed.has(thread.threadId)) continue;
+          listed.add(thread.threadId);
+          threads.push(thread);
         }
         if (flags.json) {
           return yield* printJson(threads);
